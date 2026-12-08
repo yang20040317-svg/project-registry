@@ -153,6 +153,37 @@ def blank_field(s):
     return t in ("", "-", "—", "－", "–", "/", "无", "暂无", "没有", "N/A", "n/a", "NA", "n.a.")
 
 
+# 「位置」列装的是**事实来源**，不是纯路径——SKILL.md 防假绿第 2 条明写：
+# 填 `文件:行号` / 能跑出来的命令。早期版本把整串当路径做 exists()，
+# 于是技能自己教的两种写法全被判「位置不存在」rc=1：照文档填 → check 报错，
+# 不填 → progress 又点名「没填事实来源」。两条路都错，等于自己打自己脸。
+LOC_LINE_RE = re.compile(r"^(?P<path>.+?):\d+(?:-\d+)?$")
+
+
+def loc_path(loc):
+    """事实来源 → 可校验的路径。**返回 None 表示「不适用」，不是「通过」**。
+
+    三种写法（前两种是本技能教的）：
+      纯路径       src/rpt/recon.ts      → 校验整体
+      文件:行号    src/rpt/recon.ts:12   → 行号是注解，只校验冒号前的部分
+      命令         npm run verify        → 不是路径，无从校验
+    空 / 占位词 / http(s) 引用同样不适用。
+
+    ⚠ None 的语义是**没法判**，调用方绝不能当成 landed=True——
+    否则命令类来源会把「幽灵路径」闸门整条骗开。判断依据只有一条：
+    含空白即命令（路径几乎不含空格，代价写在明处：带空格的真路径不校验）。
+    """
+    s = (loc or "").strip()
+    if blank_field(s) or s.startswith(("http://", "https://")):
+        return None
+    if re.search(r"\s", s):
+        return None                       # 命令类：不是路径
+    m = LOC_LINE_RE.match(s)
+    if m:
+        return m.group("path").strip()    # 剥掉 :行号 注解
+    return s
+
+
 def guard_fields(**kw):
     """竖线/换行会把 markdown 表格撑破——静默接受就是静默损坏，必须拦。"""
     bad = [k for k, v in kw.items() if v and ("|" in v or "\n" in v or "\r" in v)]
@@ -1098,8 +1129,11 @@ def cmd_init(a):
     for _pfx, _title in parse_dims(a.dims or ""):
         sync_naming_dim(root, _pfx, _title)
 
-    if a.scale == "F":
-        (p / "registry" / "entities").mkdir(parents=True, exist_ok=True)
+    # 详卡目录**不分档位**：L / M 档同样开卡（v1.11.0）。
+    # 理由：详卡是「职责 / 边界 / 事实来源」的落点；只有 F 档有，意味着绝大多数项目
+    # （单人 / 短周期恰恰最需要把边界写下来）根本没有地方写这三件事，
+    # 于是「优化单个资产」无从下手。目录先建好，卡在 add 时开。
+    (p / "registry" / "entities").mkdir(parents=True, exist_ok=True)
 
     log = p / "memory" / "log.md"
     if a.scale == "L" and not log.exists():
@@ -1242,13 +1276,14 @@ def cmd_add(a):
         else:
             print(f"  ⓘ 新前缀 {prefix} 已建节（`## {prefix}`）——"
                   f"建议编辑 index.md 把标题改成中文，或用 --dims \"{prefix}:维度名\" 定义")
-    if scale_of(proj(root)) == "F":
-        write_entity_card(proj(root), new_id, prefix, {
-            "NAME": a.name, "TYPE": prefix, "STATUS": a.status,
-            "PATH": a.path or "", "ALIAS": a.alias or "",
-            "DEPS": a.deps or "", "DECISION": a.decision or "", "DATE": today(),
-        })
-        print(f"  F 档：已开详卡 registry/entities/{new_id}.md")
+    # 详卡不分档位（v1.11.0）：L / M 档也开。只有 F 档开卡的话，
+    # 绝大多数项目没有地方写「职责 / 边界 / 事实来源」，单资产优化就没有落点。
+    write_entity_card(proj(root), new_id, prefix, {
+        "NAME": a.name, "TYPE": prefix, "STATUS": a.status,
+        "PATH": a.path or "", "ALIAS": a.alias or "",
+        "DEPS": a.deps or "", "DECISION": a.decision or "", "DATE": today(),
+    })
+    print(f"  已开详卡 registry/entities/{new_id}.md（职责 / 边界待填）")
     print(f"已登记 {new_id}  {a.name}  [{a.status}]")
     if a.path:
         print(f"  位置：{a.path}")
@@ -1393,6 +1428,45 @@ def cmd_loop(a):
     print(f"  开环剩 {len(loops)} 条 / 已闭环 {len(closed)} 条（历史保留，不删）")
 
 
+# 缺口清单的类别顺序。按「先堵住会让读数说谎的，再补该补的」排：
+# 幽灵路径 / 无事实来源 会让 check 与 progress 同时失真，排在详卡之前。
+GAP_ORDER = [
+    "位置指向的文件不存在",
+    "依赖了已废弃的资产",
+    "引用了未登记的 ID",
+    "标了完成却没填事实来源",
+    "详卡未开卡",
+    "详卡没填职责",
+    "详卡没填与邻居的边界",
+    "构思超期未落盘",
+    "构思未落盘",
+    "依赖了还在构思的资产",
+]
+
+
+def _print_gaps(gaps):
+    """全量缺口清单：**不截断**。
+
+    WARN 为了不刷屏只点名 3~8 个，而排优先级时最需要的恰恰是「剩下那些是谁」。
+    所以 `--gaps` 与 warns 同源、只换输出形态——不是第二套算法。
+    """
+    keys = [k for k in GAP_ORDER if k in gaps] + sorted(k for k in gaps
+                                                        if k not in GAP_ORDER)
+    if not keys:
+        print("\n=== 缺口清单 ===\n  无（这个项目目前没有待补的项）")
+        return
+    total = len({r for k in keys for r in gaps[k]})
+    print(f"\n=== 缺口清单（全量，{len(keys)} 类 / 涉及 {total} 条资产）===")
+    for k in keys:
+        ids = sorted(gaps[k])
+        print(f"\n  {k}  {len(ids)} 条")
+        # 每行 6 个，全量列出——清单的价值就在于不截断
+        for i in range(0, len(ids), 6):
+            print("    " + "、".join(ids[i:i + 6]))
+    print("\n  逐条处理：registry.py checkout <ID> → 改 → checkin <ID>")
+    print("  单个详情：registry.py card <ID>")
+
+
 def cmd_check(a):
     root = a.root or find_root()
     if not root:
@@ -1404,9 +1478,19 @@ def cmd_check(a):
     seen = {}
     planned_pending = []        # 构思中、位置还没落盘的资产（提示，不算错）
     planned_stale = []          # 其中挂了太久的：PLAN 升 WARN（阈值 idea_stale_days）
+    nofact = []                 # 标了可用/冻结却没填位置（事实来源）—— 与 progress 同口径
     idea_days = getattr(a, "idea_days", None)
     if idea_days is None:
         idea_days = idea_stale_days(p)
+    # 缺口清单：与 warns 同源，只是**不截断**。warns 为了不刷屏只点名 3~8 个，
+    # 而「剩下那些是谁」恰恰是排优先级时最需要的信息（--gaps 全量给）。
+    gaps = {}
+
+    def gap(kind, rid):
+        g = gaps.setdefault(kind, [])
+        if rid not in g:
+            g.append(rid)
+
     status_of = {d.get("ID", ""): (d.get("状态", "") or "").strip() for _, _, d in reg.rows}
     for _, pfx, d in reg.rows:
         rid = d.get("ID", "")
@@ -1417,23 +1501,32 @@ def cmd_check(a):
             errs.append(f"{rid} 状态非法：{d.get('状态','')}")
         st = (d.get("状态") or "").strip()
         loc = (d.get("位置") or "").strip()
-        on_disk = (bool(loc) and loc != "-"
-                   and not loc.startswith(("http://", "https://")))
-        landed = on_disk and (Path(root) / loc).exists()
+        lp = loc_path(loc)          # None = 不适用（命令 / 网络引用 / 空），不是「通过」
+        on_disk = lp is not None
+        landed = on_disk and (Path(root) / lp).exists()
         if st == PLANNED_STATUS:
             # 构思：位置是意向，还没落盘，不算错——进末尾的「构思中未落盘」汇总。
             if not landed:
                 planned_pending.append(rid)
+                gap("构思未落盘", rid)
                 age = days_since(d.get("更新", ""))
                 if idea_days and age is not None and age >= idea_days:
                     planned_stale.append((rid, age))
         elif on_disk and not landed:
             errs.append(f"{rid} 位置不存在：{loc}")
+            gap("位置指向的文件不存在", rid)
+        elif st in CONTENT_DONE_STATES and blank_field(loc):
+            # 与 progress 同口径（审计 D3 实测：早期版本 check 完全不管这件事，
+            # 于是同一事实两道闸门给出相反结论）。只升 WARN 不进 errs——
+            # 存量项目里这种历史账很多，一开闸就只会逼人绕过闸门。
+            nofact.append(rid)
+            gap("标了完成却没填事实来源", rid)
         for m in ID_RE.finditer(" ".join(str(v) for k, v in d.items() if not k.startswith("_"))):
             ref = m.group(0)
             if ref == rid or m.group(1) == "ADR" or ref in reg.ids():
                 continue
             warns.append(f"{rid} 引用了未登记的 {ref}")
+            gap("引用了未登记的 ID", rid)
         # 状态机闸门：「允许被依赖」列的 ❌ 必须真的被卡住，不能只是文档里画个叉。
         # 依赖了废弃资产 = 依赖链断了（错）；依赖了构思资产 = 上游没落盘（警）。
         for m in ID_RE.finditer(d.get("依赖", "") or ""):
@@ -1443,8 +1536,10 @@ def cmd_check(a):
             st = status_of.get(tgt)
             if st == "废弃":
                 errs.append(f"{rid} 依赖了已废弃的 {tgt}：依赖链断了，改指新资产或写决策卡说明")
+                gap("依赖了已废弃的资产", rid)
             elif st == "构思":
                 warns.append(f"{rid} 依赖了还在构思的 {tgt}：上游没落盘，这条依赖现在是空的")
+                gap("依赖了还在构思的资产", rid)
         # 硬闸门：research 的结论必须挂在问题或发现上
         if "research" in ptype and pfx == "CON":
             deps = d.get("依赖", "") or ""
@@ -1455,6 +1550,12 @@ def cmd_check(a):
     for rid, age in planned_stale:
         warns.append(f"构思超期未落盘：{rid} 已挂 {age} 天（阈值 {idea_days} 天）"
                      f"—— 落盘就 `set {rid} --status 在建`，不做就写决策卡说明并 retire")
+        gap("构思超期未落盘", rid)
+    if nofact:
+        warns.append(f"{len(nofact)} 条标了「{'/'.join(CONTENT_DONE_STATES)}」却没填位置"
+                     f"（事实来源）：{'、'.join(nofact[:8])}"
+                     + ("…" if len(nofact) > 8 else "")
+                     + " —— 填不出来源就不该标完成（与 progress 的读数同口径）")
     dec_dir = p / "memory" / "decisions"
     for m in ADR_RE.finditer(" ".join(
             " ".join(str(v) for k, v in d.items() if not k.startswith("_"))
@@ -1479,19 +1580,25 @@ def cmd_check(a):
     cp = p / "memory" / "context-packet.md"
     if not cp.exists():
         warns.append("没有上下文包，跑 registry.py context")
+    # 详卡：**全档位**校验（v1.11.0 从 F 档下沉到 L/M），但**报法分级**——
+    # F 档逐条点名；L/M 只给一条聚合 WARN。理由与 D3 同源：存量项目一开闸就刷屏
+    # （实例：28 条资产的项目会瞬间多 28 行 WARN），而刷屏的闸门等于没有闸门。
+    ent = p / "registry" / "entities"
+    missing, unfilled = [], []
+    for _, _, d in reg.rows:
+        rid = d.get("ID", "")
+        if not rid:
+            continue
+        f = ent / f"{rid}.md"
+        if not f.exists():
+            missing.append(rid)
+            gap("详卡未开卡", rid)
+            continue
+        if entity_unfilled(f.read_text(encoding="utf-8")):
+            unfilled.append(rid)
+        for sec in _card_gaps(f.read_text(encoding="utf-8")):
+            gap(f"详卡没填{sec}", rid)
     if scale_of(p) == "F":
-        ent = p / "registry" / "entities"
-        missing, unfilled = [], []
-        for _, _, d in reg.rows:
-            rid = d.get("ID", "")
-            if not rid:
-                continue
-            f = ent / f"{rid}.md"
-            if not f.exists():
-                missing.append(rid)
-                continue
-            if entity_unfilled(f.read_text(encoding="utf-8")):
-                unfilled.append(rid)
         if missing:
             warns.append(f"F 档缺详卡 {len(missing)} 个：{'、'.join(missing[:8])}"
                          + ("…" if len(missing) > 8 else ""))
@@ -1499,6 +1606,14 @@ def cmd_check(a):
             warns.append(f"F 档详卡没填职责/边界 {len(unfilled)} 个：{'、'.join(unfilled[:8])}"
                          + ("…" if len(unfilled) > 8 else "")
                          + " —— 答不出边界就说明它可能是邻居的重复")
+    elif missing or unfilled:
+        n = len(missing) + len(unfilled)
+        sample = (missing + unfilled)[:3]
+        warns.append(f"{n} 个资产的详卡还没填职责/边界：{'、'.join(sample)}"
+                     + ("…" if n > 3 else "")
+                     + " —— 逐个看 registry.py card <ID>；"
+                       "缺卡的用 registry.py card <ID> --write 补开")
+    if scale_of(p) == "F":
         dep = p / "registry" / "dependencies.md"
         if not dep.exists():
             warns.append("F 档缺依赖关系图，跑 registry.py graph")
@@ -1521,8 +1636,19 @@ def cmd_check(a):
                     moved.append(msg + "：依赖链断了（--strict-deps）")
         errs.extend(moved)
 
+    wb = p / "registry" / WORKBENCH_DIR
+    if wb.exists():
+        stale = sorted(f.stem for f in wb.glob("*.md"))
+        if stale:
+            warns.append(f"{len(stale)} 个工作台文件还没回填（{'、'.join(stale[:5])}"
+                         + ("…" if len(stale) > 5 else "")
+                         + "）：checkout 取出来改完要 checkin 还回去，"
+                           "否则改动永远不落地——工作台不是草稿本，是借条")
     for e in errs:
         print("ERROR  " + e)
+    if getattr(a, "gaps", False):
+        _print_gaps(gaps)
+        sys.exit(1 if errs else 0)
     for w in warns:
         print("WARN   " + w)
     if planned_pending:
@@ -1533,14 +1659,23 @@ def cmd_check(a):
     sys.exit(1 if errs else 0)
 
 
+def _card_gaps(t):
+    """详卡里**哪些段落**还是模板占位 → 段名列表（空 = 都填了）。
+
+    单一事实源：`entity_unfilled`、`card` 的分段报、`check --gaps` 全走这里。
+    三处各写一遍判据，迟早漂移成「一个数三个值」。
+    """
+    out = []
+    for sec in ("职责", "与邻居的边界"):
+        body = _section_body(t, sec) or ""
+        if not body or body.startswith("（") or "TODO" in body.upper():
+            out.append(sec)
+    return out
+
+
 def entity_unfilled(t):
     """F 档详卡是不是还停留在模板占位（职责 / 边界都没写）。"""
-    for sec in ("职责", "与邻居的边界"):
-        m = re.search(r"##\s*" + sec + r"\s*\n([\s\S]*?)(?=\n##|\Z)", t)
-        body = (m.group(1).strip() if m else "")
-        if not body or body.startswith("（") or "TODO" in body.upper():
-            return True
-    return False
+    return bool(_card_gaps(t))
 
 
 def recent_sessions(p, n=3):
@@ -1740,15 +1875,16 @@ def doctor_scan(root, reg, idea_days):
             continue
         nm = d.get("语义名", "")
         loc = _rel(d.get("位置", ""))
+        lp = loc_path(loc)
         if (d.get("状态") or "").strip() == PLANNED_STATUS:
-            if loc and has_source_files(root / loc, exts):
+            if lp and has_source_files(root / lp, exts):
                 landed.append((rid, nm, loc))       # 登记说没做，磁盘说做了 → 状态没跟上
             else:
                 age = days_since(d.get("更新", ""))
                 ideas.append((rid, nm, loc, age))
                 if idea_days and age is not None and age >= idea_days:
                     stale.append((rid, age))
-        elif loc and not (root / loc).exists():
+        elif lp and not (root / lp).exists():
             gone.append((rid, nm, loc))
     locs = [(d, _rel(d.get("位置", ""))) for _, _, d in reg.rows]
     unreg = [f for f in walk_source_files(root, exts) if not asset_of_file(locs, f)]
@@ -2584,7 +2720,17 @@ def _arch_edges_svg(g):
     return ed
 
 
-def _arch_stats_html(g, assets, cycles, god, dangling, viol):
+def rules_count(root):
+    """当前项目的架构规则条数。None = 没配规则文件（只做通用体检）。
+
+    `0` 与 `None` 都是「没有规则在守」——但前者是配了却没写，后者是压根没配。
+    两种都要说出来，否则用户看到「层间违规 0」会当成架构干净。
+    """
+    cfg = load_arch_cfg(proj(root))
+    return None if not cfg else len(rule_defs(cfg))
+
+
+def _arch_stats_html(g, assets, cycles, god, dangling, viol, rules_count=None):
     """信息叙事：徽章 / 图例 / 过滤 / 明细 / 资产表。"""
     import html as _h
     nodes = g["nodes"]; vd = g["vd"]; vi = g["vi"]; allv = g["allv"]; extra = g["extra"]
@@ -2608,12 +2754,23 @@ def _arch_stats_html(g, assets, cycles, god, dangling, viol):
         ("资产", n_tot), ("依赖边", e_tot),
         ("循环依赖", len(cycles)), ("上帝资产", len(god)), ("悬空引用", len(dangling)),
         ("层间违规", vio_cell),
+        ("规则", "—" if rules_count is None else rules_count),
     ]
+    def _warn(k, v):
+        if k in ("资产", "依赖边"):
+            return False
+        if k == "规则":
+            return v == 0  # 只有「一条规则都没有」才标黄，有规则就不吓人
+        return str(v) not in ("0", "—")
+
     hs = "".join(f'<div class="st"><span class="k">{k}</span>'
-                 f'<span class="v{" warn" if (k not in ("资产", "依赖边") and str(v) not in ("0", "—")) else ""}">'
-                 f'{v}</span></div>'
+                 f'<span class="v{" warn" if _warn(k, v) else ""}">{v}</span></div>'
                  for k, v in health)
     detail = ""
+    if rules_count == 0:
+        detail += ('<div class="al al-warn"><span class="at">规则 0 条 · 没有规则在守，0 违规 ≠ 干净</span></div>')
+    elif rules_count is None:
+        detail += ('<div class="al al-warn"><span class="at">没找到 architecture.json · 只做了通用体检，层间违规无从判定</span></div>')
     if allv:
         _nd, _ni = len(vd or []), len(vi or [])
         _src = (f"声明源 {_nd} / 导入源 {_ni}" if vi is not None
@@ -2847,12 +3004,12 @@ footer{{margin-top:72px;padding-top:16px;border-top:1px solid var(--rule);color:
 
 
 def render_arch_html(name, type_name, scale, assets, edges, dangling, cycles, god, fp,
-                     viol=None):
+                     viol=None, rules_count=None):
     g = _arch_geometry(assets, edges, dangling, cycles, viol)
     nd = _arch_nodes_svg(g)
     ed = _arch_edges_svg(g)
     bar, legend, filt, hs, detail, rows_html, top_html = _arch_stats_html(
-        g, assets, cycles, god, dangling, viol)
+        g, assets, cycles, god, dangling, viol, rules_count)
     return _arch_html(name, type_name, scale, fp, g["W_"], g["H_"], ed, nd,
                       bar, legend, filt, hs, detail, top_html, rows_html)
 
@@ -2889,14 +3046,21 @@ def cmd_viz(a):
     god = god_assets(nodes, edges)
 
     vio = arch_violations(root)
+    nrules = rules_count(root)
     out = Path(a.out) if getattr(a, "out", None) else p / "registry" / "architecture.html"
     html = render_arch_html(name, type_of(p), scale_of(p), assets, edges,
-                            dangling, cycles, god, rows_fingerprint(reg), vio)
+                            dangling, cycles, god, rows_fingerprint(reg), vio, nrules)
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(out, html)
     print(f"已生成 {out}")
     print(f"  资产 {len(assets)} / 依赖边 {len(edges)} / 循环依赖 {len(cycles)}"
           f" / 上帝资产 {len(god)} / 悬空引用 {len(dangling)}")
+    if nrules is None:
+        print("  规则 —（没找到 .project/architecture.json，层间违规无从判定）")
+    elif nrules == 0:
+        print("  ⚠ 规则 0 条：没有规则在守，0 违规 ≠ 干净")
+    else:
+        print(f"  规则 {nrules} 条")
     if vio is None:
         print("  层间违规 —（没找到 .project/architecture.json；跑 registry.py audit --init 生成规则骨架）")
     else:
@@ -3538,6 +3702,73 @@ def layer_of(cfg, rel):
     return best
 
 
+_ARCH_TOP_KEYS = {"schema", "default", "layers", "rules", "maxFanout"}
+
+
+def rule_defs(cfg):
+    """`rules` 的**唯一读法** → [rule, ...]。和 layer_defs 同一条原则：认不出就 die。
+
+    拼错键名（`rule` / `deny` / `forbid`）时静默当成 0 条规则，所有依赖走
+    `default = allow`，报告一片绿，而层间校验其实**一次都没生效**。
+    那种"没报问题"比报错糟得多——所以这里宁可当场停。
+    """
+    cfg = cfg or {}
+    unknown = [k for k in cfg
+               if not (isinstance(k, str) and (k in _ARCH_TOP_KEYS or k.startswith("_")))]
+    if unknown:
+        near = {"rule", "rulesingular", "deny", "forbid", "denylist", "policy", "policies"}
+        hint = (" 你是不是想写 `rules`？"
+                if any(str(k).lower().replace("_", "") in near for k in unknown) else "")
+        die(f"architecture.json 不认识字段 {unknown}。{hint} "
+            f"可用字段：{', '.join(sorted(_ARCH_TOP_KEYS))}"
+            f"（`_` 开头的是注释，随便写）。")
+
+    dflt = cfg.get("default", "allow")
+    if not isinstance(dflt, str) or dflt.lower() not in ("allow", "deny"):
+        die(f"`default` 是 {dflt!r}，只能是 `allow` 或 `deny`。"
+            f"拼错会静默变成 allow，等于没闸门。")
+
+    raw = cfg.get("rules")
+    if raw is None:
+        if cfg.get("layers") and dflt.lower() == "allow":
+            die("配了 `layers` 却没配 `rules`，且 `default` 是 allow："
+                "所有依赖都会放行，层间校验一次都不会生效。"
+                "补 `rules`，或把 `default` 改成 deny 做白名单。")
+        return []
+    if not isinstance(raw, list):
+        die(f"`rules` 是 {type(raw).__name__}，必须是数组："
+            f'[{{"from": "层名", "to": "层名", "allow": false}}]。'
+            f"正确写法见 `registry.py audit --init` 生成的骨架。")
+
+    names = sorted(n for n, _ in layer_defs(cfg))
+    for i, r in enumerate(raw):
+        if not isinstance(r, dict):
+            die(f"`rules` 第 {i + 1} 条是 {type(r).__name__}，必须是对象。")
+        extra = [k for k in r
+                 if k not in ("from", "to", "allow")
+                 and not (isinstance(k, str) and k.startswith("_"))]
+        if extra:
+            die(f"`rules` 第 {i + 1} 条有不认识的字段 {extra}，只能用 from / to / allow。")
+        for side in ("from", "to"):
+            tok = r.get(side, "*")
+            toks = tok if isinstance(tok, list) else [tok]
+            for t in toks:
+                if not isinstance(t, str) or not t.strip():
+                    die(f"`rules` 第 {i + 1} 条的 `{side}` 必须是非空字符串。")
+                tv = t.strip()
+                if tv == "*" or ASSET_REF_RE.match(tv) or tv in names:
+                    continue
+                if any(c in tv for c in "*/\\.?"):
+                    continue  # 路径 / glob 模式，交给 glob_match
+                die(f"`rules` 第 {i + 1} 条的 `{side}` 是 `{tv}`："
+                    f"既不是已定义的层名 {names}，也不是资产 ID 或路径模式。"
+                    f"写错层名会静默不匹配，等于没闸门。")
+        if "allow" in r and not isinstance(r["allow"], bool):
+            die(f"`rules` 第 {i + 1} 条的 `allow` 是 {type(r['allow']).__name__}，"
+                f"必须是 true / false。写成字符串 \"false\" 会被当成 true。")
+    return raw
+
+
 def _rule_match(cfg, token, layer, ref):
     if token == "*":
         return True
@@ -3550,7 +3781,7 @@ def _rule_match(cfg, token, layer, ref):
 
 def eval_rules(cfg, src_layer, dst_layer, src_ref, dst_ref, src_path, dst_path):
     """按顺序匹配规则，**第一条命中生效**（写法：先例外、后总则）。返回 (allowed, why)。"""
-    for i, r in enumerate(cfg.get("rules", []) or []):
+    for i, r in enumerate(rule_defs(cfg)):
         frm, to = r.get("from", "*"), r.get("to", "*")
         toks = to if isinstance(to, list) else [to]
         if not _rule_match(cfg, frm, src_layer, src_ref):
@@ -3570,6 +3801,7 @@ def audit_engine(root, cfg, data=None, reg=None):
     # 不能等到扫到文件才炸——空项目 / 纯文档项目扫不到文件，坏配置就被藏起来了。
     if cfg:
         layer_defs(cfg)
+        rule_defs(cfg)
     src_mode = "imports" if data else "registry"
     edges, layers, ref_files = [], {}, {}
     unassigned, unresolved, ghosts = [], [], []
@@ -3716,7 +3948,7 @@ def render_audit_md(project, res, cfg, cfg_path, vb=None):
               "**它默认不会报任何层间违规**——规则要你自己收紧（先例外、后总则）。", ""]
     else:
         L += [f"## 规则来源 `{cfg_path}`", "",
-              f"- 层 {len(cfg.get('layers', []))} 个 / 规则 {len(cfg.get('rules', []))} 条"
+              f"- 层 {len(layer_defs(cfg))} 个 / 规则 {len(rule_defs(cfg))} 条"
               f" / 未命中时默认 `{cfg.get('default', 'allow')}`"
               f" / maxFanout `{cfg.get('maxFanout', 0)}`", "",
               "匹配语义：**按顺序，第一条命中生效**——所以「先写例外、后写总则」。", ""]
@@ -3884,7 +4116,8 @@ def cmd_audit(a):
                "generated": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
                "config": cfgs if cfg else "", "source": res["source"],
                "stats": res["stats"], "findings": res["findings"],
-               "no_facts": nf, "no_facts_reason": nf_why}
+               "no_facts": nf, "no_facts_reason": nf_why,
+               "rules_count": len(rule_defs(cfg)) if cfg else None}
     out_json = Path(a.json_out) if getattr(a, "json_out", None) else p / "registry" / "architecture-audit.json"
     atomic_write(out_json, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     print(f"已生成 {out_md}")
@@ -4142,6 +4375,764 @@ def arch_violations(root):
     data = map_assets_to_files(reg, data)
     return violations_both_sources(root, cfg, reg, data)
 
+# ============================================================ 内容层 & 交付层
+#
+# 这两个维度的由来（实例 01 · soul-knight-3d，2026-10-06）：
+#   一个项目「结构完整」了（架构闸门全绿、注册表 28 条资产一条不缺），却永远推不到「做完」。
+#   查下来是三件**没机制**的事，不是三件没能力的事：
+#     ① 内容从来没被当成资产 —— 28 条资产里 0 条是内容，做了多少全靠记忆，而记忆会说「挺多的」
+#     ② 验收信号写了但没刻度 —— M0/M1/M2/M3 写得清清楚楚，却没人算过「M1 现在 30%」
+#     ③ 判定只有是/否两态 —— 「部分」没定义，于是永远悬着，既不通过也不失败
+#
+# 三条设计都沿用本技能已成型的规矩，不另发明：
+#   · 声明式：目标量写 targets.json，不写进代码
+#   · 无事实可判不静默给绿：没声明就说没声明，给警告，不假装通过
+#   · 严格模式是显式开关：默认只读数 rc=0，--strict 才红（与 audit 同一条口径）
+
+TARGETS_FILE = "targets.json"          # 落在 .project/registry/
+DELIVERY_FILE = "delivery.md"          # 落在 .project/
+# ⚠ 只有这两态计入完成度。构思/在建 不算 —— 否则「登记了就算完成」，
+#   又是一盏静默绿灯（这正是内容层最容易自欺的地方）。
+CONTENT_DONE_STATES = ("可用", "冻结")
+CONTENT_WIP_STATES = ("构思", "在建")
+MILESTONE_MARKS = (("[达成]", "done"), ("[部分]", "part"),
+                   ("[未达成]", "todo"), ("[✗]", "todo"))
+DELIVERY_MARKS = (("是", "done"), ("✓", "done"), ("达成", "done"), ("通过", "done"),
+                  ("否", "fail"), ("✗", "fail"), ("未达成", "fail"),
+                  ("部分", "part"),
+                  # 「不适用」是**判断过了**，与「未判」（还没看）不是一回事。
+                  # 审计 D2 实测：模板第 35 行教用户改判「不适用」并写理由，而早期版本
+                  # 的 DELIVERY_MARKS 不认这个词 → 落进「未判」，模板与代码互相打脸，
+                  # 且交付完成度被永久压低一条。它既不进分子，也**不进分母**。
+                  ("不适用", "na"))
+
+
+def load_targets(root):
+    """读 .project/registry/targets.json。不存在 = 没声明目标量（不是错误）。"""
+    fp = proj(root) / "registry" / TARGETS_FILE
+    if not fp.exists():
+        return {}
+    try:
+        cfg = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception as e:
+        die(f"{fp} 不是合法 JSON：{e}")
+    raw = cfg.get("targets") if isinstance(cfg, dict) else None
+    if raw is None:
+        die(f"{fp} 缺少 targets 字段")
+    if not isinstance(raw, dict):
+        die(f"{fp} 的 targets 必须是对象")
+    out = {}
+    for k, v in raw.items():
+        pfx = str(k).strip().upper()
+        if isinstance(v, bool):
+            die(f"{fp}：{k} 的目标量必须是整数")
+        if isinstance(v, int):
+            out[pfx] = {"title": "", "target": v}
+            continue
+        if isinstance(v, dict):
+            t = v.get("target")
+            if isinstance(t, bool) or not isinstance(t, int):
+                die(f"{fp}：{k} 缺 target（整数）")
+            out[pfx] = {"title": str(v.get("title", "")), "target": t}
+            continue
+        die(f"{fp}：{k} 的目标量写法不认识（写整数，或 {{\"title\":..,\"target\":N}}）")
+    return out
+
+
+def content_progress(reg, targets):
+    """按前缀算完成度。行数直接从注册表来，不另扫磁盘 —— 单一事实源。"""
+    out = []
+    for pfx in sorted(targets):
+        spec = targets[pfx]
+        done = wip = nofact = 0
+        for _, p, d in reg.rows:
+            if p != pfx:
+                continue
+            st = (d.get("状态", "") or "").strip()
+            if st in CONTENT_DONE_STATES:
+                done += 1
+                # 防假绿第 2 条的执行端：标了「可用」却没写事实来源的，
+                # 等于宣称完成而拿不出证据 —— 单独计数，读数上点名。
+                if blank_field(d.get("位置", "")):
+                    nofact += 1
+            elif st in CONTENT_WIP_STATES:
+                wip += 1
+        t = spec["target"]
+        out.append({
+            "prefix": pfx,
+            "title": spec.get("title", ""),
+            "done": done,
+            "wip": wip,
+            "nofact": nofact,
+            "target": t,
+            "gap": max(0, t - done),
+            "short": done < t,
+            "pct": (done / t * 100.0) if t > 0 else 0.0,
+        })
+    return out
+
+
+def milestone_progress(p):
+    """从 PROJECT.md 的「验收信号」段读 [达成] / [部分] / [未达成] 标记。"""
+    fp = Path(p) / "PROJECT.md"
+    if not fp.exists():
+        return None
+    seg, in_seg = [], False
+    for ln in fp.read_text(encoding="utf-8").splitlines():
+        if ln.startswith("## "):
+            if in_seg:
+                break
+            in_seg = "验收信号" in ln
+            continue
+        if in_seg:
+            seg.append(ln)
+    if not seg:
+        return None
+    items, n_done, n_part, n_todo, n_plain = [], 0, 0, 0, 0
+    for ln in seg:
+        s = ln.strip()
+        if not (s.startswith("- ") or s.startswith("* ")):
+            continue
+        body = s[2:].strip()
+        mark = ""
+        for mk, kind in MILESTONE_MARKS:
+            if body.endswith(mk):
+                mark, body = kind, body[: -len(mk)].strip()
+                break
+        items.append((body, mark))
+        if mark == "done":
+            n_done += 1
+        elif mark == "part":
+            n_part += 1
+        elif mark == "todo":
+            n_todo += 1
+        else:
+            n_plain += 1
+    total = n_done + n_part + n_todo
+    return {
+        "items": items, "done": n_done, "part": n_part, "todo": n_todo,
+        "plain": n_plain, "total": total,
+        "pct": (n_done / total * 100.0) if total else 0.0,
+    }
+
+
+def cmd_progress(a):
+    """内容完成度 + 里程碑读数。默认 rc=0（只读数），--strict 未达标 rc=4。"""
+    root = a.root or find_root()
+    if not root:
+        die("未找到 .project，先 init")
+    p = proj(root)
+    reg = Registry(root)
+    targets = load_targets(root)
+    # 防假绿第 2 条：标了「可用 / 冻结」却拿不出事实来源。
+    # 审计 D3 实测：早期版本只在 targets.json 声明过的前缀里扫 —— 而新建项目默认没有
+    # targets.json，于是纪律在它最该管的项目早期是哑的。**纪律不该有开关**，所以全局扫。
+    nf_all = [(d.get("ID", ""), pfx) for _, pfx, d in reg.rows
+              if (d.get("状态", "") or "").strip() in CONTENT_DONE_STATES
+              and pfx != "ADR" and blank_field(d.get("位置", ""))]
+
+    print("\n=== 内容完成度（只计 可用 / 冻结）===")
+    short = []
+    if not targets:
+        print(f"  ⚠ 未声明目标量（{p / 'registry' / TARGETS_FILE} 不存在或为空）→ 无事实可判，不发绿")
+        print('    写法：{"targets": {"ENEMY": {"title": "敌人种类", "target": 5}}}')
+    else:
+        rows = content_progress(reg, targets)
+        print("  " + pad("前缀", 10) + pad("内容类", 16) + pad("可用", 6)
+              + pad("在建", 6) + pad("目标", 6) + pad("缺口", 6) + "完成度")
+        for r in rows:
+            flag = "" if not r["short"] else f"  ← 差 {r['gap']}"
+            print("  " + pad(r["prefix"], 10) + pad(r["title"] or "—", 16)
+                  + pad(str(r["done"]), 6) + pad(str(r["wip"]), 6)
+                  + pad(str(r["target"]), 6) + pad(str(r["gap"]), 6)
+                  + f"{r['pct']:.0f}%{flag}")
+            if r["short"]:
+                short.append(r)
+        td = sum(r["done"] for r in rows)
+        tt = sum(r["target"] for r in rows)
+        print(f"  — 合计 {td}/{tt} = {td / tt * 100:.0f}%" if tt else "  — 合计 0")
+        print("  （未加权。权重该人定——粗略，但比「感觉还差一点」强）")
+    if nf_all:
+        print(f"\n  ⚠ {len(nf_all)} 条资产标了「{'/'.join(CONTENT_DONE_STATES)}」却没填事实来源"
+              f"（{', '.join(sorted({p for _, p in nf_all}))}）")
+        print("    「位置」列填**事实来源**（文件:行号 / 能跑出来的命令），")
+        print("    填不出来源就不该标完成 —— 否则就是宣称完成而拿不出证据。")
+    # 防假绿第 2 条的执行端已移到上面的全局扫描（审计 D3：不能只在声明了目标量的前缀里扫）
+    m = milestone_progress(p)
+    print("\n=== 里程碑（PROJECT.md 验收信号）===")
+    if m is None:
+        print("  ⚠ PROJECT.md 没有「验收信号」段 → 无事实可判")
+    elif m["total"] == 0:
+        print(f"  ⚠ {m['plain']} 条验收信号一条都没标 [达成]/[部分]/[未达成] → 无事实可判")
+        print("    验收信号不配刻度，就只是愿望")
+    else:
+        tag = {"done": "达成", "part": "部分", "todo": "未达成"}
+        for body, mark in m["items"]:
+            if mark:
+                print(f"  [{tag[mark]}]  {body}")
+        if m["plain"]:
+            print(f"  （另有 {m['plain']} 条未标注，不计入分母）")
+        tail = f"，另有 {m['part']} 条部分达成" if m["part"] else ""
+        print(f"  — {m['done']}/{m['total']} = {m['pct']:.0f}%{tail}")
+
+    if getattr(a, "strict", False) and short:
+        print(f"\n  内容闸门：{len(short)} 个前缀未达目标量"
+              f"（{', '.join(r['prefix'] for r in short)}）")
+        sys.exit(4)
+    print()
+
+
+def parse_delivery(p):
+    """解析 .project/delivery.md 的表格，取最后一列当判定。不存在返回 None。"""
+    fp = Path(p) / DELIVERY_FILE
+    if not fp.exists():
+        return None
+    rows = []
+    for ln in fp.read_text(encoding="utf-8").splitlines():
+        s = ln.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        if set("".join(cells)) <= set("-: "):     # 分隔行 |---|---|
+            continue
+        if cells[0] in ("#", "序号"):             # 表头
+            continue
+        item = cells[1].strip()
+        if item in ("", "条目"):
+            continue
+        verdict = cells[-1].strip().strip("*")
+        kind = "unjudged"
+        for mk, k in DELIVERY_MARKS:
+            if verdict == mk:
+                kind = k
+                break
+        # 「不适用（理由：纯前端）」这种带理由的写法同样算已判定 ——
+        # 判据是「这条判断过了」，不是「这个词写得严不严格」。
+        if kind == "unjudged" and verdict.startswith("不适用"):
+            kind = "na"
+        rows.append({"item": item, "fact": cells[2].strip() if len(cells) > 2 else "",
+                     "verdict": verdict, "kind": kind})
+    return rows
+
+
+def cmd_deliver(a):
+    """交付清单读数。五态：是 / 部分 / 否 / 未判 / 不适用（不适用剔除出分母）。
+    默认 rc=0，--strict 有「否」rc=5。"""
+    root = a.root or find_root()
+    if not root:
+        die("未找到 .project，先 init")
+    rows = parse_delivery(proj(root))
+    print("\n=== 交付清单 ===")
+    if rows is None:
+        print(f"  ⚠ 没有 .project/{DELIVERY_FILE} → 无事实可判，不发绿")
+        print("    模板：references/templates/delivery.md.tpl")
+        return
+    if not rows:
+        print(f"  ⚠ {DELIVERY_FILE} 里没解析出条目 → 无事实可判")
+        return
+    n_done = sum(1 for r in rows if r["kind"] == "done")
+    n_part = sum(1 for r in rows if r["kind"] == "part")
+    n_fail = sum(1 for r in rows if r["kind"] == "fail")
+    n_un = sum(1 for r in rows if r["kind"] == "unjudged")
+    n_na = sum(1 for r in rows if r["kind"] == "na")
+    total = len(rows)
+    base = total - n_na          # 不适用 = 已判定，剔除出分母
+    for r in rows:
+        print(f"  [{r['verdict'] or '未判'}]  {r['item']}")
+    na_txt = f" / 不适用 {n_na}" if n_na else ""
+    print(f"\n  — 是 {n_done} / 部分 {n_part} / 否 {n_fail} / 未判 {n_un}"
+          f"{na_txt}（共 {total} 条）")
+    if base:
+        print(f"  — 严格完成度 {n_done}/{base} = {n_done / base * 100:.0f}%"
+              "（部分与未判都不算通过）")
+    else:
+        print("  — 严格完成度 无分母（所有条目都判为不适用）→ 无事实可判")
+    if n_na:
+        print(f"  「不适用」{n_na} 条已判定，剔除出分母——"
+              "它与「未判」不是一回事：前者是判断过了，后者是没有。")
+    if n_part or n_un:
+        print("  ⚠ 「部分」不是通过、「未判」不发绿：都不进分子，所以交付完成度永远到不了 100%。")
+        print("    这是故意的——让那几条一直挂在读数上，而不是勾完就忘。")
+    if getattr(a, "strict", False) and n_fail:
+        print(f"\n  交付闸门：{n_fail} 条未通过")
+        sys.exit(5)
+    print()
+
+
+def _mentions_of(p, rid, cap=12):
+    """记忆层里提到这个 ID 的地方 → ([(相对路径, 行号, 原文)], 被截断的条数)。
+
+    只扫记忆层（decisions / sessions / log），不扫注册表 —— 注册表那一行本体已经在上面了。
+    """
+    pat = re.compile(r"(?<![\w-])" + re.escape(rid) + r"(?![\w-])")
+    files = []
+    for sub in ("decisions", "sessions"):
+        base = Path(p) / "memory" / sub
+        if base.exists():
+            files += sorted(base.glob("*.md"))
+    lg = Path(p) / "memory" / "log.md"
+    if lg.exists():
+        files.append(lg)
+    hits = []
+    for f in files:
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            continue
+        rel = f.relative_to(Path(p)).as_posix()
+        for i, ln in enumerate(lines, 1):
+            if pat.search(ln):
+                hits.append((rel, i, ln.strip()))
+    return hits[:cap], max(0, len(hits) - cap)
+
+
+def cmd_card(a):
+    """单资产全景卡（只读）：把同一个 ID 散在各处的痕迹聚成一张。
+
+    起因很具体：想知道 `MOD-005` 到底怎么回事，得翻注册表 + 14 张 ADR + 8 个会话
+    + 开环 + 详卡，五个地方。ID 有了，但没有「把 ID 拎出来看一眼」这个动作。
+    `--write`：详卡缺失时补开一张（幂等，已存在不动）—— 详卡下沉到 L/M 之后，
+    存量资产普遍没有卡，而没卡就等于「优化单个资产」没有落点。
+    """
+    root = a.root or find_root()
+    if not root:
+        die("未找到 .project，先 init")
+    p = proj(root)
+    reg = Registry(root)
+    rid = (a.id or "").strip().upper()
+    hit = None
+    for _, pfx, d in reg.rows:
+        if (d.get("ID", "") or "").upper() == rid:
+            hit = (pfx, d)
+            break
+    if hit is None:
+        near = nearest_ids(rid, reg.ids())
+        die(f"没有 {rid} 这个资产"
+            + (f"。你是想找 {'、'.join(near[:3])}？" if near
+               else "（registry.py list 看全部）"))
+    pfx, d = hit
+    eid = d.get("ID", "")
+    st = (d.get("状态") or "").strip()
+    loc = (d.get("位置") or "").strip()
+    lp = loc_path(loc)              # None = 不适用（命令 / 网络引用 / 空）
+    on_disk = lp is not None
+    landed = on_disk and (Path(root) / lp).exists()
+
+    def split_ids(s):
+        return [x.strip() for x in re.split(r"[,，、/]+", s or "") if x.strip()]
+
+    status_of = {r[2].get("ID", ""): (r[2].get("状态", "") or "").strip()
+                 for r in reg.rows}
+    notes = []
+
+    print(f"\n=== {eid} · {d.get('语义名', '')} ===")
+    print("  " + pad("前缀", 8) + (pfx or "—"))
+    print("  " + pad("状态", 8) + (st or "（空）"))
+    print("  " + pad("别名", 8) + (d.get("别名", "") or "—"))
+    print("  " + pad("更新", 8) + (d.get("更新", "") or "—"))
+
+    print("\n--- 事实来源 ---")
+    if not loc or blank_field(loc):
+        print("  " + pad("位置", 8) + "（未填）")
+        if st in CONTENT_DONE_STATES:
+            notes.append(f"标了「{st}」却没填位置 —— 填不出事实来源就不该标完成")
+    else:
+        mark = ("✓ 存在" if landed
+                else "— 网络引用" if loc.startswith(("http://", "https://"))
+                else "— 命令（不校验）" if lp is None
+                else "✗ 文件不存在")
+        print("  " + pad("位置", 8) + loc + "   " + mark)
+        if on_disk and not landed:
+            notes.append("位置指向的文件不存在 —— 幽灵引用")
+
+    print("\n--- 依赖 ---")
+    out = split_ids(d.get("依赖", ""))
+    if out:
+        for t in out:
+            s = status_of.get(t)
+            flag = "" if s else "  ⚠ 未登记"
+            if s == "废弃":
+                flag = "  ⚠ 依赖链断了（它已废弃）"
+            elif s == "构思":
+                flag = "  ⚠ 上游没落盘"
+            print(f"  → {t}（{s or '未登记'}）{flag}")
+            if not s:
+                notes.append(f"依赖了未登记的 {t}")
+            elif s == "废弃":
+                notes.append(f"依赖了已废弃的 {t}")
+    else:
+        print("  → 无")
+    rdeps = [dd.get("ID", "") for _, _, dd in reg.rows
+             if dd.get("ID", "") != eid and eid in split_ids(dd.get("依赖", ""))]
+    print("  ← " + ("、".join(rdeps) if rdeps else "无（没人依赖它）"))
+
+    print("\n--- 决策 ---")
+    dec_dir = p / "memory" / "decisions"
+    refs = []
+    for m in ADR_RE.finditer(d.get("决策", "") or ""):
+        num = int(m.group(1))
+        fs = sorted(dec_dir.glob(f"ADR-{num:03d}-*.md"))
+        refs.append((f"ADR-{num:03d}", fs[0].name if fs else None))
+    if refs:
+        for tag, fn in refs:
+            print(f"  决策列：{tag}" + (f"  ✓ {fn}" if fn else "  ⚠ 文件不存在"))
+            if not fn:
+                notes.append(f"{tag} 被引用但决策卡文件不存在")
+    else:
+        print("  决策列：无")
+    hits, cut = _mentions_of(p, eid)
+    if hits:
+        for rel, i, ln in hits:
+            print(f"  提及：{rel}:{i}  {ln[:70]}")
+        if cut:
+            print(f"  （另有 {cut} 处未列出）")
+    else:
+        print("  提及：记忆层里没有（决策卡 / 会话 / 流水都没写到它）")
+
+    print("\n--- 开环 ---")
+    loops, _closed = read_open_loops(p)
+    own = [l for l in loops if eid in (l.get("assets") or "")]
+    if own:
+        for l in own:
+            print(f"  · {l['item']}" + (f"  （卡在：{l['blocked']}）" if l.get("blocked") else ""))
+    else:
+        print("  无")
+
+    print("\n--- 详卡 ---")
+    ent = p / "registry" / "entities"
+    ef = ent / f"{eid}.md"
+    rel_ent = ef.relative_to(Path(p)).as_posix()
+    if not ef.exists():
+        print(f"  未开卡：{rel_ent}")
+        if getattr(a, "write", False):
+            write_entity_card(p, eid, pfx, {
+                "NAME": d.get("语义名", ""), "TYPE": pfx, "STATUS": st,
+                "PATH": loc, "ALIAS": d.get("别名", ""),
+                "DEPS": d.get("依赖", ""), "DECISION": d.get("决策", ""),
+                "DATE": today(),
+            })
+            print("  ✓ 已补开（模板，职责 / 边界待填）")
+        else:
+            print("  补开：registry.py card <ID> --write")
+            notes.append("详卡未开 —— 职责 / 边界 / 事实来源没有落点")
+    else:
+        ct = ef.read_text(encoding="utf-8")
+        print(f"  {rel_ent}")
+        # 分段报：拿去优化时要知道**是哪一段**没填，一句"职责/边界没填"让人还得自己翻
+        for sec in ("职责", "与邻居的边界"):
+            body = _section_body(ct, sec) or ""
+            ok = bool(body) and not body.startswith("（") and "TODO" not in body.upper()
+            print(f"    {sec}：{'✓ 已填' if ok else '⚠ 还是模板占位'}")
+            if not ok:
+                notes.append(f"详卡的「{sec}」没填 —— "
+                             + ("答不出边界就说明它可能是邻居的重复"
+                                if sec == "与邻居的边界"
+                                else "一句话说不出它是干什么的，说明它可能不止干一件事"))
+
+    print("\n--- 待办 ---")
+    if notes:
+        for n in notes:
+            print(f"  ⚠ {n}")
+    else:
+        print("  无")
+    print(f"\n  改本体：registry.py set {eid} --status 可用 --path <事实来源>")
+    print(f"  改详卡：编辑 .project/{rel_ent}")
+    print()
+
+
+WORKBENCH_DIR = "workbench"     # .project/registry/workbench/
+
+
+def _wb_path(p, rid):
+    return Path(p) / "registry" / WORKBENCH_DIR / f"{rid}.md"
+
+
+def _sha(s):
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+
+
+def _row_line(root, rid):
+    """从 index.md 取这一行的**原文**。
+
+    指纹必须基于原文，不能基于解析后的 cells：解析会归一化空格，源文件被改了一个
+    空格就检测不出来 —— 而那正是冲突检测最该抓住的一类改动。
+    """
+    idx = proj(root) / "registry" / "index.md"
+    for ln in idx.read_text(encoding="utf-8").splitlines():
+        s = ln.rstrip()
+        if not s.strip().startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip().strip("|").split("|")]
+        if cells and cells[0].upper() == rid.upper():
+            return s
+    return None
+
+
+def _section_body(text, title):
+    m = re.search(r"(?ms)^##\s*" + re.escape(title) + r"\s*$(.*?)(?=^##\s|\Z)", text)
+    return m.group(1).strip() if m else None
+
+
+def _replace_section(text, title, body):
+    """替换 markdown 里某个 `## title` 段的内容（保留标题与其后所有其他段）。"""
+    lines = text.splitlines()
+    out, i, hit = [], 0, False
+    while i < len(lines):
+        ln = lines[i]
+        if re.match(r"^##\s*" + re.escape(title) + r"\s*$", ln):
+            out += [ln, "", body.strip(), ""]
+            i += 1
+            while i < len(lines) and not lines[i].startswith("## "):
+                i += 1
+            hit = True
+            continue
+        out.append(ln)
+        i += 1
+    return ("\n".join(out).rstrip() + "\n") if hit else None
+
+
+def _wb_section(txt, title):
+    """取工作台文件里 `## 【可改】title` 段（【只读】段取不到，按设计就不回填）。"""
+    m = re.search(r"(?ms)^##\s*【可改】\s*" + re.escape(title) + r"\s*$(.*?)(?=^##\s|\Z)", txt)
+    return m.group(1) if m else None
+
+
+def _find_row(reg, rid):
+    for _, pfx, d in reg.rows:
+        if (d.get("ID", "") or "").upper() == rid.upper():
+            return pfx, d
+    return None, None
+
+
+def cmd_checkout(a):
+    """把一个资产取到工作台：改完 `checkin` 回填。
+
+    为什么需要它：`card` 能看，但看完了要改，还得回到五个文件里分别改。
+    工作台把「可改的部分」抽成一个自包含文件，改完一次性还回去。
+    指纹记在文件里，checkin 时比对 —— 取出期间源文件被改过就不许回填。
+    """
+    root = a.root or find_root()
+    if not root:
+        die("未找到 .project，先 init")
+    p = proj(root)
+    reg = Registry(root)
+    rid = a.id.upper()
+    pfx, d = _find_row(reg, rid)
+    if d is None:
+        near = nearest_ids(rid, reg.ids())
+        die(f"没有 {rid} 这个资产"
+            + (f"。你是想找 {'、'.join(near[:3])}？" if near else "（registry.py list 看全部）"))
+    line = _row_line(root, rid)
+    if line is None:
+        die(f"{rid} 在 index.md 里找不到原始行（注册表可能被手改坏了）")
+    ent = p / "registry" / "entities" / f"{rid}.md"
+    card = ent.read_text(encoding="utf-8") if ent.exists() else None
+    header = reg.header_of.get(pfx) or COLUMNS
+
+    wf = _wb_path(p, rid)
+    if wf.exists() and not getattr(a, "force", False):
+        die(f"{wf.name} 已经存在（上次取出来还没还）。"
+            f"要么先 `checkin {rid}`，要么 `checkout {rid} --force` 覆盖重取。")
+
+    L = [f"# 工作台 · {rid} · {d.get('语义名', '')}", "",
+         f"> 改完跑 `registry.py checkin {rid}` 回填。"
+         f"只改标 **【可改】** 的区块；**【只读】** 区块是给你参考的，改了不回填。",
+         "",
+         "<!-- checkout-base",
+         f"row: {_sha(line)}",
+         f"card: {_sha(card) if card else '-'}",
+         f"at: {today()}",
+         "-->", "",
+         "## 【可改】注册表行", "",
+         "<!-- 一行，列序别动；ID 列不许改 -->",
+         "| " + " | ".join(header) + " |",
+         "|" + "---|" * len(header),
+         "| " + " | ".join([(d.get(c, "") or "") for c in header]) + " |", ""]
+    for sec in ("职责", "与邻居的边界"):
+        body = _section_body(card, sec) if card else None
+        L += [f"## 【可改】详卡 · {sec}", "",
+              body if body else ("（详卡没开，写了内容回填时自动开）" if card is None
+                                 else "（详卡里没有这一段）"), ""]
+    L += ["## 【只读】参考（改了不回填）", ""]
+    rdeps = [dd.get("ID", "") for _, _, dd in reg.rows
+             if dd.get("ID", "") != rid
+             and rid in [x.strip() for x in re.split(r"[,，、/]+", dd.get("依赖", "") or "") if x.strip()]]
+    L.append(f"- 入向依赖（谁依赖它）：{'、'.join(rdeps) if rdeps else '无'}")
+    loc = (d.get("位置") or "").strip()
+    if not loc or blank_field(loc):
+        L.append("- 事实来源：（未填）")
+    else:
+        lp = loc_path(loc)
+        mark = ("不适用（命令 / 网络引用）" if lp is None
+                else "存在" if (Path(root) / lp).exists()
+                else "文件不存在")
+        L.append(f"- 事实来源：{loc}（{mark}）")
+    hits, cut = _mentions_of(p, rid)
+    if hits:
+        L.append("- 记忆层提及：")
+        L += [f"  - {rel}:{i}" for rel, i, _ in hits]
+        if cut:
+            L.append(f"  - （另有 {cut} 处）")
+    else:
+        L.append("- 记忆层提及：无")
+    L.append("")
+
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text("\n".join(L), encoding="utf-8")
+    print(f"已取出 → {wf}")
+    print(f"  改完：registry.py checkin {rid}"
+          + "（--diff 先看要改什么，再决定写不写）")
+
+
+def cmd_checkin(a):
+    """把工作台的改动回填进项目。
+
+    四道保险，缺一道就别做双向写回：
+      ① **指纹冲突检测** —— 取出期间源文件被改过就拒绝（不静默覆盖别人的改动）
+      ② **只认【可改】区块** —— 【只读】区块改了也不回填
+      ③ **走原闸门** —— 状态合法性、竖线/换行、依赖悬空，全部复用 set 的校验，不绕过
+      ④ **写前备份** —— copy_backup，且 `--diff` 可以先只看不动手
+    """
+    root = a.root or find_root()
+    if not root:
+        die("未找到 .project，先 init")
+    p = proj(root)
+    rid = a.id.upper()
+    wf = _wb_path(p, rid)
+    if not wf.exists():
+        die(f"没有工作台文件（{wf}）。先跑 registry.py checkout {rid}")
+    txt = wf.read_text(encoding="utf-8")
+
+    m = re.search(r"<!--\s*checkout-base\s*(.*?)-->", txt, re.S)
+    if not m:
+        die("工作台文件缺 `<!-- checkout-base -->` 指纹块 —— 它被改坏了，重新 checkout")
+    base = {}
+    for ln in m.group(1).splitlines():
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            base[k.strip()] = v.strip()
+
+    reg = Registry(root, lock=True)
+    pfx, d = _find_row(reg, rid)
+    if d is None:
+        die(f"没有 {rid} 这个资产（它在你 checkout 之后被删了？）")
+    line = _row_line(root, rid)
+    if line is None:
+        die(f"{rid} 在 index.md 里找不到原始行")
+    ent = p / "registry" / "entities" / f"{rid}.md"
+    card_before = ent.read_text(encoding="utf-8") if ent.exists() else None
+    cur = {"row": _sha(line), "card": _sha(card_before) if card_before else "-"}
+
+    if not getattr(a, "force", False):
+        if cur["row"] != base.get("row"):
+            die(f"{rid} 的注册表行在你 checkout 之后被改过（{base.get('row')} → {cur['row']}）。"
+                f"\n  先看 registry.py card {rid} 确认现状，再 checkout --force 重取。")
+        if cur["card"] != base.get("card"):
+            die(f"{rid} 的详卡在你 checkout 之后被改过（{base.get('card')} → {cur['card']}）。"
+                f"\n  先看 registry.py card {rid} 确认现状，再 checkout --force 重取。")
+
+    # ① 注册表行
+    seg = _wb_section(txt, "注册表行")
+    if seg is None:
+        die("工作台里没有 `## 【可改】注册表行` 区块，回填无从下手")
+    header = reg.header_of.get(pfx) or COLUMNS
+    trows = []
+    for ln in seg.splitlines():
+        s = ln.strip()
+        if not s.startswith("|") or SEP_RE.match(s):
+            continue
+        trows.append([c.strip() for c in s.strip().strip("|").split("|")])
+    if len(trows) < 2:
+        die("【可改】注册表行里没有数据行（表头下面要有一行）")
+    if len(trows) > 2:
+        die("【可改】注册表行只能有一行数据 —— 一次只回填一个资产")
+    wb_header, data = trows[0], trows[1]
+    # 列序必须一致：用户调了列序还照着位置写，就是把语义名写进状态列 —— 静默错列
+    if wb_header != header:
+        die(f"列序不对。项目里的列是：{' | '.join(header)}")
+    if len(data) != len(header):
+        die(f"数据行 {len(data)} 列，表头 {len(header)} 列 —— 别增删列")
+    newvals = dict(zip(header, data))
+    if (newvals.get("ID", "") or "").upper() != rid:
+        die(f"ID 列不许改（{newvals.get('ID','')} ≠ {rid}）—— ID 永不回收是本技能的底线")
+
+    changes = {}
+    for c in header:
+        if c in ("ID", "更新"):
+            continue
+        old, nv = (d.get(c, "") or ""), newvals.get(c, "")
+        if nv != old:
+            changes[c] = nv
+    # ③ 走原闸门，不绕过
+    if "状态" in changes and changes["状态"] and changes["状态"] not in VALID_STATUS:
+        die(f"状态必须是：{' / '.join(sorted(VALID_STATUS))}")
+    guard_fields(**changes)
+    if "依赖" in changes:
+        gate_deps(rid, changes["依赖"], reg.ids(),
+                  allow=getattr(a, "allow_dangling_deps", False))
+
+    # ② 详卡段落
+    bodies = {}
+    for sec in ("职责", "与邻居的边界"):
+        s2 = _wb_section(txt, f"详卡 · {sec}")
+        if s2 is None:
+            continue
+        body = "\n".join(l for l in s2.splitlines()
+                         if not l.strip().startswith("<!--")).strip()
+        if body:
+            bodies[sec] = body
+    card_after = card_before
+    if bodies:
+        if card_after is None:
+            write_entity_card(p, rid, pfx, {
+                "NAME": d.get("语义名", ""), "TYPE": pfx,
+                "STATUS": (d.get("状态") or ""), "PATH": (d.get("位置") or ""),
+                "ALIAS": d.get("别名", ""), "DEPS": d.get("依赖", ""),
+                "DECISION": d.get("决策", ""), "DATE": today(),
+            })
+            card_after = ent.read_text(encoding="utf-8")
+            print(f"  详卡原先没开，已先补开 → {ent.name}")
+        for sec, body in bodies.items():
+            card_after = _replace_section(card_after, sec, body) or card_after
+
+    items = [(c, (d.get(c, "") or "（空）"), changes[c] or "（空）") for c in changes]
+    if card_before is not None and card_after != card_before:
+        for sec in bodies:
+            ob = _section_body(card_before, sec) or ""
+            nb = _section_body(card_after, sec) or ""
+            if ob != nb:
+                items.append((f"详卡·{sec}", _clip(ob, 40) or "（空）",
+                              _clip(nb, 40) or "（空）"))
+
+    print(f"\n=== checkin {rid} ===")
+    if not items:
+        print("  没有改动（工作台里的区块与项目现状一致）")
+        if not getattr(a, "keep", False):
+            wf.unlink()
+            print("  工作台已清理")
+        return
+    for k, o, n in items:
+        print(f"  {k}：{o} → {n}")
+    if getattr(a, "diff", False):
+        print("\n  --diff：只预览，没写盘。去掉 --diff 才真回填。")
+        return
+
+    bak = copy_backup(p, "checkin-")
+    changes["更新"] = short_date()
+    reg.update(rid, changes)
+    reg.save()
+    if card_after is not None and card_after != card_before:
+        atomic_write(ent, card_after)
+    print(f"\n  已回填 {len(items)} 处。备份：{bak}")
+    if getattr(a, "keep", False):
+        print(f"  工作台保留：{wf}")
+    else:
+        wf.unlink()
+        print("  工作台已清理")
+
+
 def main():
     force_utf8_io()
     ap = argparse.ArgumentParser(prog="registry.py", description="project-registry 落盘工具")
@@ -4208,6 +5199,8 @@ def main():
     p.set_defaults(fn=cmd_list)
 
     p = sub.add_parser("check", help="一致性闸门：ID / 状态 / 位置 / 决策引用 / 开环 / 依赖状态机")
+    p.add_argument("--gaps", action="store_true",
+                   help="只打全量缺口清单（按类型分组、列出全部 ID，不截断）")
     p.add_argument("--idea-days", dest="idea_days", type=int, default=None,
                    help="构思超期阈值（天），覆盖 PROJECT.md 与内置默认；0 = 关闭超期升级")
     p.add_argument("--strict-deps", dest="strict_deps", action="store_true",
@@ -4291,6 +5284,47 @@ def main():
     p.add_argument("--json", dest="json_out", default=None)
     p.add_argument("--root")
     p.set_defaults(fn=cmd_diff)
+
+    p = sub.add_parser("progress",
+                       help="内容完成度：目标量 vs 可用数（--strict 未达标 rc=4）")
+    p.add_argument("--strict", action="store_true",
+                   help="未达目标量时退出码 4（挂 CI / 宣布完成时用）；默认只读数")
+    p.add_argument("--root")
+    p.set_defaults(fn=cmd_progress)
+
+    p = sub.add_parser("deliver",
+                       help="交付清单：是/部分/否/未判/不适用 读数（--strict 有「否」rc=5）")
+    p.add_argument("--strict", action="store_true",
+                   help="存在「否」时退出码 5；默认只读数")
+    p.add_argument("--root")
+    p.set_defaults(fn=cmd_deliver)
+
+    p = sub.add_parser("card",
+                       help="单资产全景卡（只读）：把散在注册表/详卡/决策/会话/开环里的同一个 ID 聚成一张")
+    p.add_argument("id")
+    p.add_argument("--write", action="store_true",
+                   help="详卡缺失时补开一张（幂等，已有不动）")
+    p.add_argument("--root")
+    p.set_defaults(fn=cmd_card)
+
+    p = sub.add_parser("checkout",
+                       help="把一个资产取到工作台（--force 覆盖重取）")
+    p.add_argument("id")
+    p.add_argument("--force", action="store_true", help="覆盖已存在的工作台文件")
+    p.add_argument("--root")
+    p.set_defaults(fn=cmd_checkout)
+
+    p = sub.add_parser("checkin",
+                       help="把工作台的改动回填进项目（--diff 只预览，--keep 保留工作台）")
+    p.add_argument("id")
+    p.add_argument("--diff", action="store_true", help="只打印将要发生的改动，不写盘")
+    p.add_argument("--keep", action="store_true", help="回填后保留工作台文件")
+    p.add_argument("--force", action="store_true",
+                   help="跳过冲突检测（源文件在你取出后被改过时才需要）")
+    p.add_argument("--allow-dangling-deps", action="store_true",
+                   help="允许依赖指向未登记的 ID（与 set 同闸门）")
+    p.add_argument("--root")
+    p.set_defaults(fn=cmd_checkin)
 
     p = sub.add_parser("quick", help="一行起项目并登记第一条资产（轻量上手，自动 init）")
     p.add_argument("name", help="第一条资产的语义名")
